@@ -1,0 +1,8 @@
+node_modules/
+cloud-sync/node_modules/
+cloud-sync/login-state.json
+cloud-sync/last-snapshot.json
+cloud-sync/.sync-failed-reported
+.sync-failed-reported
+*.log
+.DS_Store
