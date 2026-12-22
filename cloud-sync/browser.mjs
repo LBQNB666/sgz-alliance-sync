@@ -1,4 +1,5 @@
 import { chromium } from 'playwright-core';
+import zlib from 'node:zlib';
 import { memberUrl } from './fast-fetch.js';
 
 // 灵犀账号 OAuth 登录页（手机号 + 短信验证码 / 密码）。
@@ -51,7 +52,13 @@ export function loadStorageStateFromEnvOrFile(filePath) {
   if (filePath) {
     rawText = String(filePath);
   } else if (process.env.SNS_STORAGE_STATE_B64) {
-    rawText = Buffer.from(process.env.SNS_STORAGE_STATE_B64, 'base64').toString('utf8');
+    // 登录态可能以 gzip+base64 保存（GitHub Secret 单值上限 48KB，压缩后体积很小）
+    const buf = Buffer.from(process.env.SNS_STORAGE_STATE_B64, 'base64');
+    if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) {
+      try { rawText = zlib.gunzipSync(buf).toString('utf8'); } catch (e) { throw new AuthExpiredError('官方社区登录态压缩数据损坏，请重新导出'); }
+    } else {
+      rawText = buf.toString('utf8');
+    }
   } else if (process.env.SNS_STORAGE_STATE) {
     rawText = process.env.SNS_STORAGE_STATE;
   }

@@ -8,6 +8,7 @@
  * 直接关闭浏览器窗口也会安全退出，不会残留等待中的进程。
  */
 import fs from 'node:fs';
+import path from 'node:path';
 import { launchBrowser, openCommunityPage, LOGIN_URL, COMMUNITY_ORIGIN, communityLoginCallbackUrl, extractOAuthCode } from './browser.mjs';
 import { DEFAULT_CIRCLE_ID } from './fast-fetch.js';
 
@@ -18,6 +19,8 @@ function argValue(name) {
 const outFile = argValue('--out') || 'login-state.json';
 const circleId = (process.env.ALLIANCE_CIRCLE_ID || DEFAULT_CIRCLE_ID).trim();
 const timeoutMs = Math.max(60, Number(argValue('--timeout') || 600)) * 1000;
+const phone = (argValue('--phone') || process.env.LOGIN_PHONE || '').replace(/\D/g, '');
+const codeFile = argValue('--code-file') || path.join(process.cwd(), 'sms-code.txt');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function readCommunityTokens(state) {
@@ -30,6 +33,7 @@ function readCommunityTokens(state) {
 }
 
 async function main() {
+  try { if (phone && fs.existsSync(codeFile)) fs.unlinkSync(codeFile); } catch (e) {}
   console.log('[login] 正在打开灵犀账号登录页面，请在弹出的浏览器窗口里登录（手机号+验证码 或 密码）……');
   const browser = await launchBrowser({ headless: false });
   let closed = false;
@@ -79,11 +83,27 @@ async function main() {
     });
     await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
     console.log('[login] 登录页已打开。登录成功后会自动继续；不想登录时按 Esc 或点页面右上角「取消登录」，也可直接关闭标签页。');
+    if (phone) {
+      const phoneInput = page.locator('input[placeholder="手机号码"]').first();
+      await phoneInput.waitFor({ state: 'visible', timeout: 30000 });
+      await phoneInput.fill(phone);
+      console.log('[login] 已填入手机号：' + phone.replace(/^(\d{3})\d{4}(\d{4})$/, '$1****$2'));
+      await page.getByText('获取验证码', { exact: true }).first().click({ force: true }).catch(async () => {
+        await page.getByText('获取验证码', { exact: false }).first().click();
+      });
+      await sleep(1200);
+      let tipText = '';
+      try { tipText = (await page.evaluate(() => (document.body.innerText || '').slice(0, 600))).replace(/\n/g, ' | '); } catch (e) {}
+      console.log('[login] 已点击「获取验证码」。如窗口出现拼图/滑块验证，请在窗口中拖动完成；收到短信验证码后发给助手。');
+      if (/拼图|滑块|拖动|安全验证/.test(tipText)) console.log('[login] 页面提示需要完成安全验证，请在窗口中操作。');
+      console.log('[login] 手机号已提交，等待短信验证码……');
+    }
 
     const deadline = Date.now() + timeoutMs;
     let state = null;
     let cancelled = false;
     let callbackOpened = false;
+    let codeSubmitted = false;
     while (Date.now() < deadline) {
       if (closed) { cancelled = true; break; }
       if (page.isClosed()) { cancelled = true; break; }
@@ -96,6 +116,27 @@ async function main() {
           state = cur;
           break;
         }
+        // 如果助手把用户发来的短信验证码写进了 sms-code.txt，就自动填入并提交登录
+        if (phone && !codeSubmitted && !callbackOpened && fs.existsSync(codeFile)) {
+          let raw = '';
+          try { raw = fs.readFileSync(codeFile, 'utf8'); } catch (e) {}
+          const m = raw.match(/\d{4,8}/);
+          if (m) {
+            try { fs.unlinkSync(codeFile); } catch (e) {}
+            const codeInput = page.locator('input[placeholder="短信验证码"]').first();
+            if (await codeInput.count()) {
+              const cb = page.locator('input[type="checkbox"]').first();
+              if (await cb.count() && !(await cb.isChecked().catch(() => false))) {
+                await cb.check({ force: true }).catch(async () => { await page.getByText('我已详细阅读并同意', { exact: false }).first().click({ force: true }).catch(() => {}); });
+              }
+              await codeInput.fill(m[0]);
+              await page.getByText('登录或注册', { exact: true }).first().click({ force: true });
+              codeSubmitted = true;
+              console.log('[login] 已填入短信验证码并点击「登录或注册」，正在等待登录结果……');
+              continue;
+            }
+          }
+        }
         if (!callbackOpened) {
           const code = oauthCode || extractOAuthCode(page.url());
           if (code) {
@@ -107,7 +148,7 @@ async function main() {
       } catch (e) {
         if (closed || page.isClosed()) { cancelled = true; break; }
       }
-      await sleep(1000);
+      await sleep(500);
     }
     if (cancelled) throw new Error('已取消登录');
     if (!state) throw new Error(exchangeError ? `官方社区登录失败：${exchangeError}` : `等待登录超时（${Math.round(timeoutMs / 1000)} 秒），请重新运行脚本再登录一次`);
@@ -121,10 +162,19 @@ async function main() {
     // 重新读取一次最新登录态（社区页面可能刷新了令牌）
     const latest = await context.storageState().catch(() => state);
     const tk = readCommunityTokens(latest);
-    const finalState = tk.token && tk.key ? latest : state;
-    fs.writeFileSync(outFile, JSON.stringify(finalState), { encoding: 'utf8', mode: 0o600 });
-    console.log(`[login] 已保存登录态：${outFile}`);
-    console.log('[login] 请把它转成 base64 后填入 GitHub 仓库 Secret：SNS_STORAGE_STATE_B64');
+    const rawState = tk.token && tk.key ? latest : state;
+    // 只保留社区站点必需的数据，去掉第三方域名的 cookie/缓存，避免体积超过 GitHub Secret 48KB 上限
+    const keepCookie = (c) => /(^|\.)lingxigames\.com$/i.test(String(c && c.domain || '').replace(/^\./, ''));
+    const origin = 'https://sgzzlb-community.lingxigames.com';
+    const entry = (rawState.origins || []).find(o => o && String(o.origin || '').replace(/\/$/, '') === origin) || { origin, localStorage: [] };
+    const finalState = {
+      cookies: (rawState.cookies || []).filter(keepCookie),
+      origins: [{ origin, localStorage: Array.isArray(entry.localStorage) ? entry.localStorage : [] }],
+    };
+    const json = JSON.stringify(finalState);
+    fs.writeFileSync(outFile, json, { encoding: 'utf8', mode: 0o600 });
+    console.log(`[login] 已保存登录态：${outFile}（精简后 ${Buffer.byteLength(json)} 字节，原 ${Buffer.byteLength(JSON.stringify(rawState))} 字节）`);
+    console.log('[login] 下一步会自动压缩并写入 GitHub 仓库 Secret：SNS_STORAGE_STATE_B64');
     await context.close().catch(() => {});
   } finally {
     await browser.close().catch(() => {});
