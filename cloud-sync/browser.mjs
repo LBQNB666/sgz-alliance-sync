@@ -59,6 +59,10 @@ export function loadStorageStateFromEnvOrFile(filePath) {
 
 const READY_JS = `(() => {
   if (document.readyState !== 'complete') return false;
+  // 未登录时页面也会渲染出导航标签，必须同时确认本地已有社区登录令牌，避免扫码前就误判为“已就绪”
+  const token = localStorage.getItem('sns_token') || '';
+  const key = localStorage.getItem('sns_key') || '';
+  if (!token || !key) return false;
   const tabs = [...document.querySelectorAll('.at-tabs__item')];
   if (tabs.some(e => /主战盟|圈子/.test(e.textContent || ''))) {
     if (tabs.some(e => /主战盟/.test(e.textContent || ''))) return true;
