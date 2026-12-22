@@ -1,10 +1,22 @@
 import { chromium } from 'playwright-core';
 import { memberUrl } from './fast-fetch.js';
 
-// 灵犀账号 OAuth 登录页（手机号 + 短信验证码 / 密码）。必须在登录前直接打开这个地址，
-// 不能先打开成员列表：未登录时成员列表会一直卡在“加载中”，也没有登录入口。
-export const LOGIN_URL = 'https://account-lingxi.aligames.com/#/oauth?clientId=sns&redirectUri=https%3A%2F%2Fsgzzlb-community.lingxigames.com%2Fweapp-login&responseType=code&scope=profiles&state=1&falseRedirect=https%3A%2F%2Fsgzzlb-community.lingxigames.com%2Fweapp-login';
+// 灵犀账号 OAuth 登录页（手机号 + 短信验证码 / 密码）。
+// 回调直接指向社区站点，登录成功后会带着 code 回到社区；再由 /#/account-login 路由换取 sns_token / sns_key。
+export const LOGIN_URL = 'https://account-lingxi.aligames.com/#/oauth?clientId=sns&redirectUri=' + encodeURIComponent('https://sgzzlb-community.lingxigames.com/s3-yd-prod/') + '&responseType=code&scope=profiles&state=1&falseRedirect=' + encodeURIComponent('https://sgzzlb-community.lingxigames.com/s3-yd-prod/');
 export const COMMUNITY_ORIGIN = 'https://sgzzlb-community.lingxigames.com';
+export function communityLoginCallbackUrl(code) {
+  return `${COMMUNITY_ORIGIN}/s3-yd-prod/?code=${encodeURIComponent(code)}&redirectRoute=%2Fhome#/account-login`;
+}
+export function extractOAuthCode(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.origin !== COMMUNITY_ORIGIN) return '';
+    let code = u.searchParams.get('code') || '';
+    if (!code && u.hash.includes('?')) code = new URLSearchParams(u.hash.slice(u.hash.indexOf('?') + 1)).get('code') || '';
+    return code || '';
+  } catch (e) { return ''; }
+}
 
 export class AuthExpiredError extends Error {
   constructor(message) {
