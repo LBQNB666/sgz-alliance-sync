@@ -1,12 +1,14 @@
 /**
- * 本地扫码登录并导出官方社区登录态（只需偶尔执行一次）
+ * 本地登录官方社区并导出登录态（只需偶尔执行一次）
  *
  * 用法：
  *   node cloud-sync/login-save.mjs --out login-state.json
- * 打开窗口后扫码登录，页面出现「主战盟」成员列表后脚本会自动保存 storageState。
+ * 打开浏览器窗口后，在「灵犀账号登录」页面用手机号 + 短信验证码或密码登录，
+ * 登录成功并跳回社区、能正常读取主战盟成员列表后，脚本会自动保存 storageState。
+ * 直接关闭浏览器窗口也会安全退出，不会残留等待中的进程。
  */
 import fs from 'node:fs';
-import { launchBrowser, openCommunityPage } from './browser.mjs';
+import { launchBrowser, openCommunityPage, LOGIN_URL, COMMUNITY_ORIGIN } from './browser.mjs';
 import { DEFAULT_CIRCLE_ID } from './fast-fetch.js';
 
 function argValue(name) {
@@ -16,30 +18,86 @@ function argValue(name) {
 const outFile = argValue('--out') || 'login-state.json';
 const circleId = (process.env.ALLIANCE_CIRCLE_ID || DEFAULT_CIRCLE_ID).trim();
 const timeoutMs = Math.max(60, Number(argValue('--timeout') || 600)) * 1000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function readCommunityTokens(state) {
+  const origin = state && Array.isArray(state.origins)
+    ? state.origins.find((o) => o && o.origin === COMMUNITY_ORIGIN)
+    : null;
+  const list = origin && Array.isArray(origin.localStorage) ? origin.localStorage : [];
+  const get = (name) => (list.find((x) => x && x.name === name)?.value || '');
+  return { token: get('sns_token'), key: get('sns_key') };
+}
 
 async function main() {
-  console.log('[login] 正在打开官方社区页面，请在弹出的浏览器窗口里扫码登录……');
+  console.log('[login] 正在打开灵犀账号登录页面，请在弹出的浏览器窗口里登录（手机号+验证码 或 密码）……');
   const browser = await launchBrowser({ headless: false });
+  let closed = false;
+  browser.on('disconnected', () => { closed = true; });
   try {
-    // 先用空登录态打开，让用户登录
-    const { context, page } = await openCommunityPage({
-      browser,
-      storageState: { cookies: [], origins: [] },
-      circleId,
-      timeoutMs,
-      allowLogin: true,
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      locale: 'zh-CN',
+      timezoneId: 'Asia/Shanghai',
     });
-    const state = await context.storageState();
-    const origin = state.origins.find(o => o.origin === 'https://sgzzlb-community.lingxigames.com');
-    const names = origin ? origin.localStorage.map(x => x.name) : [];
-    if (!names.includes('sns_token') || !names.includes('sns_key')) {
-      throw new Error('登录态里仍然没有 sns_token / sns_key，请确认已完整登录社区账号');
+    // 在每个页面注入“取消登录”提示：按 Esc 或点击右上角提示即可安全退出并关闭浏览器
+    // 注意：必须在 newPage 之前注册，保证首个打开的登录页也能生效
+    await context.addInitScript(() => {
+      if (window.__sgzCancelLoginInit) return;
+      window.__sgzCancelLoginInit = true;
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') document.title = '__SGZ_CANCEL_LOGIN__';
+      });
+      const addTip = () => {
+        if (!document.body || document.getElementById('sgz-login-cancel-tip')) return;
+        const tip = document.createElement('div');
+        tip.id = 'sgz-login-cancel-tip';
+        tip.textContent = '取消登录（按 Esc 或点这里）';
+        tip.style.cssText = 'position:fixed;top:8px;right:8px;z-index:2147483647;background:rgba(20,20,20,.82);color:#fff;padding:6px 10px;border-radius:6px;font:12px/1.5 sans-serif;cursor:pointer;user-select:none;';
+        tip.addEventListener('click', () => { document.title = '__SGZ_CANCEL_LOGIN__'; });
+        document.body.appendChild(tip);
+      };
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', addTip); else addTip();
+    });
+    const page = await context.newPage();
+    await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    console.log('[login] 登录页已打开。登录成功后会自动继续；不想登录时按 Esc 或点页面右上角「取消登录」，也可直接关闭标签页。');
+
+    const deadline = Date.now() + timeoutMs;
+    let state = null;
+    let cancelled = false;
+    while (Date.now() < deadline) {
+      if (closed) { cancelled = true; break; }
+      if (page.isClosed()) { cancelled = true; break; }
+      try {
+        if ((await page.title().catch(() => '')) === '__SGZ_CANCEL_LOGIN__') { cancelled = true; break; }
+        const cur = await context.storageState();
+        const tk = readCommunityTokens(cur);
+        if (tk.token && tk.key) {
+          state = cur;
+          break;
+        }
+      } catch (e) {
+        if (closed || page.isClosed()) { cancelled = true; break; }
+      }
+      await sleep(1200);
     }
-    fs.writeFileSync(outFile, JSON.stringify(state), { encoding: 'utf8', mode: 0o600 });
+    if (cancelled) throw new Error('已取消登录');
+    if (!state) throw new Error(`等待登录超时（${Math.round(timeoutMs / 1000)} 秒），请重新运行脚本再登录一次`);
+
+    console.log('[login] 检测到社区登录态，正在确认主战盟成员页面可以正常读取……');
+    // 等页面从灵犀账号跳回社区（若已跳回则立即通过）
+    try { await page.waitForURL(/sgzzlb-community\.lingxigames\.com/, { timeout: 20000 }); } catch (e) {}
+    const verify = await openCommunityPage({ browser, storageState: state, circleId, timeoutMs: 90000, allowLogin: false });
+    await verify.context.close().catch(() => {});
+
+    // 重新读取一次最新登录态（社区页面可能刷新了令牌）
+    const latest = await context.storageState().catch(() => state);
+    const tk = readCommunityTokens(latest);
+    const finalState = tk.token && tk.key ? latest : state;
+    fs.writeFileSync(outFile, JSON.stringify(finalState), { encoding: 'utf8', mode: 0o600 });
     console.log(`[login] 已保存登录态：${outFile}`);
     console.log('[login] 请把它转成 base64 后填入 GitHub 仓库 Secret：SNS_STORAGE_STATE_B64');
-    console.log('[login] Windows PowerShell： [Convert]::ToBase64String([IO.File]::ReadAllBytes("' + outFile + '"))');
-    console.log('[login] Linux/macOS：        base64 -w0 ' + outFile);
     await context.close().catch(() => {});
   } finally {
     await browser.close().catch(() => {});
