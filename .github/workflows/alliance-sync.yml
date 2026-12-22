@@ -1,0 +1,73 @@
+name: Alliance Cloud Sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "触发来源：scheduled / manual"
+        required: false
+        default: "manual"
+      requested_at:
+        description: "触发时间戳（仅日志用）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alliance-cloud-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Fetch official community snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud-sync/package-lock.json
+
+      - name: Install cloud-sync dependencies
+        working-directory: cloud-sync
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: Run cloud sync
+        env:
+          SNS_STORAGE_STATE_B64: ${{ secrets.SNS_STORAGE_STATE_B64 }}
+          SYNC_UPLOAD_TOKEN: ${{ secrets.SYNC_UPLOAD_TOKEN }}
+          SNAPSHOT_UPLOAD_URL: ${{ vars.SNAPSHOT_UPLOAD_URL || 'https://sgz-law-pages.pages.dev/api/alliance/snapshot' }}
+          ALLIANCE_GUILD_ID: ${{ vars.ALLIANCE_GUILD_ID || '6b13710bafacf100e916bab1' }}
+          ALLIANCE_CIRCLE_ID: ${{ vars.ALLIANCE_CIRCLE_ID || '6ab5c6f15980e94408073832' }}
+          ALLIANCE_NAME_FALLBACK: ${{ vars.ALLIANCE_NAME || '问鼎丨九霄' }}
+          SYNC_REASON: ${{ inputs.reason }}
+          SYNC_FAILED_FLAG: .sync-failed-reported
+        run: node cloud-sync/run-sync.mjs
+
+      - name: Report generic failure if script did not report
+        if: failure()
+        env:
+          SYNC_UPLOAD_TOKEN: ${{ secrets.SYNC_UPLOAD_TOKEN }}
+          SNAPSHOT_UPLOAD_URL: ${{ vars.SNAPSHOT_UPLOAD_URL || 'https://sgz-law-pages.pages.dev/api/alliance/snapshot' }}
+        run: |
+          if [ -f .sync-failed-reported ]; then
+            echo "具体失败原因已由抓取脚本上报到云端。"
+            exit 0
+          fi
+          if [ -z "$SYNC_UPLOAD_TOKEN" ] || [ -z "$SNAPSHOT_UPLOAD_URL" ]; then
+            echo "未配置 SYNC_UPLOAD_TOKEN 或 SNAPSHOT_UPLOAD_URL，跳过失败上报。"
+            exit 0
+          fi
+          FAIL_URL="${SNAPSHOT_UPLOAD_URL%/snapshot}/sync/fail"
+          curl -sS -X POST "$FAIL_URL" \
+            -H "Authorization: Bearer $SYNC_UPLOAD_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"error":"GitHub Actions 抓取失败（可能是登录态过期、依赖安装失败或浏览器异常），请查看 Actions 日志"}' \
+            --max-time 20 || true
