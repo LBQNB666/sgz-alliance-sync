@@ -120,6 +120,17 @@ function clipText(s, max) {
   const t = String(s || '');
   return t.length > max ? t.slice(0, Math.max(0, max - 1)) + '…' : t;
 }
+// 诊断 URL 只保留 origin+path，剥离 query/hash（回调链接可能携带 OAuth code），避免令牌类信息进入日志/报错
+export function sanitizeDiagnosticUrl(rawUrl) {
+  const u = String(rawUrl || '');
+  if (!u) return '';
+  try {
+    const p = new URL(u);
+    return p.origin + p.pathname;
+  } catch (e) {
+    return u.split(/[?#]/)[0];
+  }
+}
 
 // v2.4.2：社区页面导航容错。
 // 线上曾出现官方站点偶发 60s 内未完成 domcontentloaded（直接 page.goto 超时、单次无重试）。
@@ -216,13 +227,12 @@ export async function openCommunityPage({
       try { log.warn(`[open] 第 ${attempt}/${maxTries} 次检测到登录失效 401（耗时 ${dur}ms），不重试`); } catch (e) {}
       throw new AuthExpiredError('官方社区登录已失效（HTTP 401），请重新扫码登录并更新 GitHub Secret SNS_STORAGE_STATE_B64');
     }
-    let info = { title: '', url: '', body: '', tokenLen: 0, originLoaded: false };
+    let info = { title: '', url: '', tokenLen: 0, originLoaded: false };
     if (!navError) {
       try {
         info = await page.evaluate(`({
           title: document.title,
           url: location.href,
-          body: (document.body.innerText || '').slice(0, 160),
           tokenLen: (localStorage.getItem('sns_token') || '').length,
           originLoaded: location.origin === 'https://sgzzlb-community.lingxigames.com',
         })`);
@@ -235,7 +245,7 @@ export async function openCommunityPage({
     }
     const reason = navError
       ? ('导航失败(' + Math.round(navTimeout / 1000) + 's): ' + errBrief(navError))
-      : ('页面未就绪(' + Math.round(timeoutMs / 1000) + 's): ' + [info.title || '无标题', info.url || '', info.body || '空白页'].join(' '));
+      : ('页面未就绪(' + Math.round(timeoutMs / 1000) + 's): ' + [info.title || '无标题', sanitizeDiagnosticUrl(info.url)].filter(Boolean).join(' '));
     failures.push({ attempt, durationMs: dur, reason: clipText(reason, 110) });
     try { log.warn(`[open] 第 ${attempt}/${maxTries} 次打开社区页面失败（耗时 ${dur}ms）：${clipText(reason, 260)}`); } catch (e) {}
     if (attempt < maxTries) {
