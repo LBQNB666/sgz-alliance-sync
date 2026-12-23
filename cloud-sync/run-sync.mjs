@@ -22,6 +22,7 @@ import {
   buildFastFetchJs, buildResolveGuildJs, mapMember, chinaTime, guildMemberCheck,
 } from './fast-fetch.js';
 import { launchBrowser, openCommunityPage, loadStorageStateFromEnvOrFile, withTimeout } from './browser.mjs';
+import { fetchTeamsFromOfficial, buildNoAccessPayload } from './team-fetch.js';
 
 function argValue(name) {
   const i = process.argv.indexOf(name);
@@ -75,7 +76,7 @@ async function main() {
   const circleId = (process.env.ALLIANCE_CIRCLE_ID || DEFAULT_CIRCLE_ID).trim();
   const storageState = normalizeLoginState();
   const playerId = detectPlayerId(storageState);
-  console.log(`[sync] 开始抓取：guild=${guildId} circle=${circleId} player=${playerId} reason=${process.env.SYNC_REASON || 'manual'}`);
+  console.log(`[sync] 开始抓取：guild=${guildId} circle=${circleId} reason=${process.env.SYNC_REASON || 'manual'}`);
   const browser = await launchBrowser({ headless: !headed });
   let context, page;
   try {
@@ -140,7 +141,7 @@ async function main() {
       fs.writeFileSync(outFile, JSON.stringify(payload, null, 2), 'utf8');
       console.log('[sync] 已写入本地快照：' + outFile);
     }
-    console.log(`[sync] 抓取成功：同盟=${guildName} 总成员=${members.length} 在盟=${active} 触发官方刷新=${payload.syncTriggered} 等待官方完成=${payload.waitedOfficial}${payload.syncNote ? ' 备注=' + payload.syncNote : ''}`);
+    console.log(`[sync] 抓取成功：总成员=${members.length} 在盟=${active} 退盟=${members.length - active} 触发官方刷新=${payload.syncTriggered} 等待官方完成=${payload.waitedOfficial}${payload.syncNote ? ' 备注=' + payload.syncNote : ''}`);
 
     // 5) 回传云端
     if (!noUpload) {
@@ -160,6 +161,71 @@ async function main() {
         throw new Error(`快照回传失败（HTTP ${res.status}）：${(body && body.message) || text.slice(0, 200)}`);
       }
       console.log(`[sync] 云端回传成功：快照编号=${body.item && body.item.id} 重复=${!!body.duplicate}`);
+
+      // v2.5.0：队伍红度数据（独立文档 g:<scope>:teams；失败隔离，绝不能影响主成员快照同步）
+      const teamsUrl = process.env.TEAMS_SYNC_URL || uploadUrl.replace(/\/snapshot\/?$/, '/teams/sync');
+      if (teamsUrl && token) {
+        const t0 = Date.now();
+        let teamsPayload = null;
+        let teamsStatus = '';
+        try {
+          const ct2 = chinaTime(new Date());
+          const tr = await fetchTeamsFromOfficial(page, {
+            circleId,
+            timeoutMs: 90000,
+            fetchedAt: new Date().toISOString(),
+            fetchedAtLocal: ct2.text,
+            gameGuildId: guildId,
+            guildName,
+          });
+          if (tr.status === 'no_access') {
+            teamsPayload = buildNoAccessPayload({ gameGuildId: guildId, fetchedAt: new Date().toISOString(), fetchedAtLocal: ct2.text, error: 'NO_ACCESS' });
+          } else {
+            teamsPayload = Object.assign({}, tr.payload, { gameGuildId: guildId });
+            if (!teamsPayload.members || !teamsPayload.members.length) {
+              teamsPayload.status = 'empty';
+              teamsPayload.error = '官方队伍接口返回空数据';
+            }
+          }
+          teamsPayload.workspaceId = (process.env.ALLIANCE_WORKSPACE_ID || '').trim() || undefined;
+          const tbytes = Buffer.byteLength(JSON.stringify(teamsPayload), 'utf8');
+          if (tbytes > 500 * 1024) console.warn(`[sync] 队伍数据体积 ${(tbytes / 1024).toFixed(0)}KB 超过目标 500KB（后端硬上限约 512KB）`);
+          const tRes = await fetch(teamsUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+            body: JSON.stringify(teamsPayload),
+            signal: AbortSignal.timeout(45000),
+          });
+          const tText = await tRes.text();
+          let tBody = null;
+          try { tBody = JSON.parse(tText); } catch (e) {}
+          if (!tRes.ok || !tBody || !tBody.ok) {
+            throw new Error('队伍数据回传失败（HTTP ' + tRes.status + '）' + ((tBody && tBody.message) ? '：' + String(tBody.message).slice(0, 100) : ''));
+          }
+          teamsStatus = tBody.status || teamsPayload.status || 'success';
+          console.log(`[sync] 队伍同步成功：状态=${teamsStatus} 成员=${teamsPayload.members ? teamsPayload.members.length : 0} 官方total=${teamsPayload.total || 0} 体积=${(tbytes / 1024).toFixed(0)}KB 耗时=${Date.now() - t0}ms`);
+        } catch (teamsErr) {
+          const brief = String(teamsErr && teamsErr.message ? teamsErr.message : teamsErr).replace(/\s+/g, ' ').slice(0, 180);
+          console.warn('[sync] 队伍同步失败（不影响主快照，保留上次成功队伍数据）：' + brief);
+          // 仅上报状态与脱敏错误摘要；失败不会覆盖上次成功内容
+          try {
+            const ct3 = chinaTime(new Date());
+            await fetch(teamsUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+              body: JSON.stringify({
+                gameGuildId: guildId,
+                workspaceId: (process.env.ALLIANCE_WORKSPACE_ID || '').trim() || undefined,
+                status: 'failed',
+                error: brief,
+                fetchedAt: new Date().toISOString(),
+                fetchedAtLocal: ct3.text,
+              }),
+              signal: AbortSignal.timeout(20000),
+            }).then(() => {}).catch(() => {});
+          } catch (e2) {}
+        }
+      }
     }
   } finally {
     await context?.close().catch(() => {});
