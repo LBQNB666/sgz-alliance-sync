@@ -63,7 +63,7 @@ async function failReport(message) {
     const r = await fetch(failUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({ error: String(message || '抓取失败').slice(0, 280) }),
+      body: JSON.stringify({ error: String(message || '抓取失败').replace(/\s+/g, ' ').trim().slice(0, 280) }),
       signal: AbortSignal.timeout(15000),
     });
     return r.ok;

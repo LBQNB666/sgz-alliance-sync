@@ -112,62 +112,145 @@ const READY_JS = `(() => {
   return false;
 })()`;
 
-export async function openCommunityPage({ browser, storageState, circleId, timeoutMs = 60000, allowLogin = false }) {
-  const context = await browser.newContext({
-    storageState,
-    viewport: { width: 1280, height: 900 },
-    locale: 'zh-CN',
-    timezoneId: 'Asia/Shanghai',
-  });
-  const page = await context.newPage();
-  let authExpired = false;
-  page.on('response', (res) => {
+function errBrief(e) {
+  const s = e && e.message ? e.message : String(e || '');
+  return s.replace(/\s+/g, ' ').trim();
+}
+function clipText(s, max) {
+  const t = String(s || '');
+  return t.length > max ? t.slice(0, Math.max(0, max - 1)) + '…' : t;
+}
+
+// v2.4.2：社区页面导航容错。
+// 线上曾出现官方站点偶发 60s 内未完成 domcontentloaded（直接 page.goto 超时、单次无重试）。
+// 这里改为：先等待响应返回（commit），把页面渲染等待交给 READY 轮询；每次失败都重建 context/page 重试，
+// 整体受 totalTimeoutMs 约束，避免拖过 Actions 10 分钟；AuthExpiredError 绝不重试/吞掉。
+export async function openCommunityPage({
+  browser, storageState, circleId,
+  timeoutMs = 60000, allowLogin = false,
+  navTimeoutMs = 45000, maxAttempts = 3, retryDelayMs = 1500,
+  totalTimeoutMs = 240000, pollIntervalMs = 800, log = console,
+}) {
+  const targetUrl = memberUrl(circleId);
+  const startedAt = Date.now();
+  const openDeadline = startedAt + Math.max(1000, Number(totalTimeoutMs) || 240000);
+  const maxTries = allowLogin ? 1 : Math.max(1, Number(maxAttempts) || 1);
+  const failures = [];
+  for (let attempt = 1; attempt <= maxTries; attempt++) {
+    const remain = openDeadline - Date.now();
+    if (remain <= 0) {
+      failures.push({ attempt, durationMs: 0, reason: '总时限已耗尽，未再发起导航' });
+      break;
+    }
+    const t0 = Date.now();
+    let context = null;
+    let page = null;
+    let authExpired = false;
     try {
-      if (res.status() === 401 && /\/api\/user\/get_my_info/.test(res.url())) authExpired = true;
-    } catch (e) {}
-  });
-  page.on('pageerror', () => {});
-  await page.goto(memberUrl(circleId), { waitUntil: 'domcontentloaded', timeout: 60000 });
-  const deadline = Date.now() + timeoutMs;
-  let ready = false;
-  while (Date.now() < deadline) {
-    if (authExpired && !allowLogin) break;
+      context = await browser.newContext({
+        storageState,
+        viewport: { width: 1280, height: 900 },
+        locale: 'zh-CN',
+        timezoneId: 'Asia/Shanghai',
+      });
+      page = await context.newPage();
+      page.on('response', (res) => {
+        try {
+          if (res.status() === 401 && /\/api\/user\/get_my_info/.test(res.url())) authExpired = true;
+        } catch (e) {}
+      });
+      page.on('pageerror', () => {});
+    } catch (e) {
+      await context?.close().catch(() => {});
+      const dur = Date.now() - t0;
+      failures.push({ attempt, durationMs: dur, reason: '创建页面失败: ' + errBrief(e) });
+      try { log.warn(`[open] 第 ${attempt}/${maxTries} 次创建页面失败（耗时 ${dur}ms）：${clipText(errBrief(e), 240)}`); } catch (e2) {}
+      if (attempt < maxTries) {
+        const wait = Math.min(retryDelayMs, Math.max(0, openDeadline - Date.now()));
+        if (wait > 0) await new Promise(r => setTimeout(r, wait));
+      }
+      continue;
+    }
+
+    const navTimeout = Math.max(1000, Math.min(Number(navTimeoutMs) || 45000, openDeadline - Date.now()));
     try {
-      ready = await page.evaluate(READY_JS);
-      if (ready) break;
+      log.log(`[open] 第 ${attempt}/${maxTries} 次打开社区页面（等待 commit，导航超时 ${Math.round(navTimeout / 1000)}s，就绪轮询 ${Math.round(timeoutMs / 1000)}s）`);
     } catch (e) {}
-    await new Promise(r => setTimeout(r, 800));
-  }
-  if (!ready) {
-    let info = { title: '', url: '', body: '', tokenLen: 0 };
+    let navError = null;
     try {
-      info = await page.evaluate(`({
-        title: document.title,
-        url: location.href,
-        body: (document.body.innerText || '').slice(0, 160),
-        tokenLen: (localStorage.getItem('sns_token') || '').length,
-      })`);
-    } catch (e) {}
+      await page.goto(targetUrl, { waitUntil: 'commit', timeout: navTimeout });
+    } catch (e) {
+      navError = e;
+    }
+
+    if (!navError) {
+      const readyDeadline = Math.min(openDeadline, Date.now() + Math.max(1000, Number(timeoutMs) || 60000));
+      let ready = false;
+      while (Date.now() < readyDeadline) {
+        if (authExpired && !allowLogin) break;
+        try {
+          ready = await page.evaluate(READY_JS);
+          if (ready) break;
+        } catch (e) {}
+        const wait = Math.min(Math.max(100, Number(pollIntervalMs) || 800), Math.max(0, readyDeadline - Date.now()));
+        if (wait > 0) await new Promise(r => setTimeout(r, wait));
+      }
+      if (ready) {
+        // 切到「主战盟」标签，尽量与桌面版一致（接口读取不依赖表格，失败不阻断）
+        try {
+          await page.evaluate(`(() => {
+            const tabs = [...document.querySelectorAll('.at-tabs__item')];
+            const main = tabs.find(e => /主战盟/.test(e.textContent || ''));
+            if (main && !main.className.includes('active')) main.click();
+            return true;
+          })()`);
+          await new Promise(r => setTimeout(r, 1200));
+        } catch (e) {}
+        return { context, page };
+      }
+    }
+
+    const dur = Date.now() - t0;
+    if (authExpired && !allowLogin) {
+      await context.close().catch(() => {});
+      try { log.warn(`[open] 第 ${attempt}/${maxTries} 次检测到登录失效 401（耗时 ${dur}ms），不重试`); } catch (e) {}
+      throw new AuthExpiredError('官方社区登录已失效（HTTP 401），请重新扫码登录并更新 GitHub Secret SNS_STORAGE_STATE_B64');
+    }
+    let info = { title: '', url: '', body: '', tokenLen: 0, originLoaded: false };
+    if (!navError) {
+      try {
+        info = await page.evaluate(`({
+          title: document.title,
+          url: location.href,
+          body: (document.body.innerText || '').slice(0, 160),
+          tokenLen: (localStorage.getItem('sns_token') || '').length,
+          originLoaded: location.origin === 'https://sgzzlb-community.lingxigames.com',
+        })`);
+      } catch (e) {}
+    }
     await context.close().catch(() => {});
-    if (allowLogin) {
-      throw new Error(`等待扫码登录超时（${Math.round(timeoutMs / 1000)} 秒），未检测到「主战盟」成员页面`);
+    if (!navError && !allowLogin && info.originLoaded && !info.tokenLen) {
+      try { log.warn(`[open] 第 ${attempt}/${maxTries} 次已加载社区域但缺少登录令牌（耗时 ${dur}ms），不重试`); } catch (e) {}
+      throw new AuthExpiredError('官方社区登录已失效（缺少登录令牌），请重新扫码登录并更新 GitHub Secret SNS_STORAGE_STATE_B64');
     }
-    if (authExpired || !info.tokenLen) {
-      throw new AuthExpiredError('官方社区登录已失效（HTTP 401 或缺少登录令牌），请重新扫码登录并更新 GitHub Secret SNS_STORAGE_STATE_B64');
+    const reason = navError
+      ? ('导航失败(' + Math.round(navTimeout / 1000) + 's): ' + errBrief(navError))
+      : ('页面未就绪(' + Math.round(timeoutMs / 1000) + 's): ' + [info.title || '无标题', info.url || '', info.body || '空白页'].join(' '));
+    failures.push({ attempt, durationMs: dur, reason: clipText(reason, 110) });
+    try { log.warn(`[open] 第 ${attempt}/${maxTries} 次打开社区页面失败（耗时 ${dur}ms）：${clipText(reason, 260)}`); } catch (e) {}
+    if (attempt < maxTries) {
+      const wait = Math.min(retryDelayMs, Math.max(0, openDeadline - Date.now()));
+      if (wait > 0) await new Promise(r => setTimeout(r, wait));
     }
-    throw new Error(`社区页面未在 ${Math.round(timeoutMs / 1000)} 秒内加载完成（${info.title || '无标题'} ${info.url || ''}）：${info.body || '空白页'}`);
   }
-  // 切到「主战盟」标签，尽量与桌面版一致（接口读取不依赖表格，失败不阻断）
-  try {
-    await page.evaluate(`(() => {
-      const tabs = [...document.querySelectorAll('.at-tabs__item')];
-      const main = tabs.find(e => /主战盟/.test(e.textContent || ''));
-      if (main && !main.className.includes('active')) main.click();
-      return true;
-    })()`);
-    await new Promise(r => setTimeout(r, 1200));
-  } catch (e) {}
-  return { context, page };
+
+  const totalDur = Date.now() - startedAt;
+  if (allowLogin) {
+    throw new Error(`等待扫码登录超时（${Math.round(timeoutMs / 1000)} 秒），未检测到「主战盟」成员页面`);
+  }
+  const detail = failures.map(f => `#${f.attempt}(${f.durationMs}ms) ${f.reason}`).join('；');
+  const summary = `社区页面打开失败（已尝试 ${failures.length} 次，总耗时 ${(totalDur / 1000).toFixed(1)}s）：${detail}`;
+  throw new Error(clipText(summary, 280));
 }
 
 export async function withTimeout(promise, ms, label) {

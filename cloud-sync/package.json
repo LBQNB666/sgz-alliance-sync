@@ -5,6 +5,7 @@
   "type": "module",
   "description": "同盟数据看板云端抓取（GitHub Actions + Playwright）",
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
     "login": "node login-save.mjs --out login-state.json",
     "sync:local": "node run-sync.mjs --login-state login-state.json --no-upload --out last-snapshot.json"
   },
