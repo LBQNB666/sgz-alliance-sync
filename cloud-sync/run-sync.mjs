@@ -12,6 +12,9 @@
  *   PLAYER_ID              默认从 storageState 的 localStorage 自动识别，找不到用 121090931
  *   SYNC_REASON            manual / scheduled（仅日志）
  *   SYNC_OUT               把快照另存为本地 JSON（调试用）
+ *   SYNC_STATUS_URL        心跳状态端点（缺省由 SNAPSHOT_UPLOAD_URL 推导 /sync/status）
+ *   ALLIANCE_WORKSPACE_ID  工作区 ID（心跳/队伍上报按需带上）
+ *   ALLIANCE_SYNC_HEARTBEAT=1  仅在 --no-upload 干跑模式下强制发送心跳（默认不发）
  *
  * 用法：
  *   node cloud-sync/run-sync.mjs --login-state login-state.json --no-upload --out last-snapshot.json
@@ -22,7 +25,8 @@ import {
   buildFastFetchJs, buildResolveGuildJs, mapMember, chinaTime, guildMemberCheck,
 } from './fast-fetch.js';
 import { launchBrowser, openCommunityPage, loadStorageStateFromEnvOrFile, withTimeout } from './browser.mjs';
-import { fetchTeamsFromOfficial, buildNoAccessPayload } from './team-fetch.js';
+import { fetchTeamsFromOfficial, buildNoAccessPayload, verifyTeamsOwnership } from './team-fetch.js';
+import { createHeartbeat } from './heartbeat.mjs';
 
 function argValue(name) {
   const i = process.argv.indexOf(name);
@@ -32,6 +36,10 @@ const noUpload = process.argv.includes('--no-upload');
 const headed = process.argv.includes('--headed');
 const loginStateFile = argValue('--login-state');
 const outFile = argValue('--out') || process.env.SYNC_OUT || '';
+
+// 运行状态心跳（SPEC 2.B.12）：失败仅告警，不影响主同步与退出码
+const hb = createHeartbeat({ noUpload });
+const syncStart = Date.now();
 
 function detectPlayerId(storageState) {
   if (process.env.PLAYER_ID) return String(process.env.PLAYER_ID).trim();
@@ -72,8 +80,10 @@ async function failReport(message) {
 }
 
 async function main() {
+  await hb.start({ reason: process.env.SYNC_REASON || 'manual' });
   const guildId = (process.env.ALLIANCE_GUILD_ID || DEFAULT_GUILD_ID).trim();
   const circleId = (process.env.ALLIANCE_CIRCLE_ID || DEFAULT_CIRCLE_ID).trim();
+  let teamsStatus = '';
   const storageState = normalizeLoginState();
   const playerId = detectPlayerId(storageState);
   console.log(`[sync] 开始抓取：guild=${guildId} circle=${circleId} reason=${process.env.SYNC_REASON || 'manual'}`);
@@ -167,21 +177,33 @@ async function main() {
       if (teamsUrl && token) {
         const t0 = Date.now();
         let teamsPayload = null;
-        let teamsStatus = '';
         try {
           const ct2 = chinaTime(new Date());
+          // v2.8.0：把本盟在盟成员 playerId 集合与盟名传给抓取器 —— 抓取器会切换到本盟绑定角色视角并按此校验归属
+          const activePlayerIdSet = new Set(members.filter(m => !m.isLeave && m.playerId).map(m => String(m.playerId)));
           const tr = await fetchTeamsFromOfficial(page, {
             circleId,
-            timeoutMs: 90000,
+            timeoutMs: 120000,
             fetchedAt: new Date().toISOString(),
             fetchedAtLocal: ct2.text,
             gameGuildId: guildId,
             guildName,
+            expectedGuildName: guildName,
+            expectedActiveIds: activePlayerIdSet,
           });
           if (tr.status === 'no_access') {
             teamsPayload = buildNoAccessPayload({ gameGuildId: guildId, fetchedAt: new Date().toISOString(), fetchedAtLocal: ct2.text, error: 'NO_ACCESS' });
           } else {
-            teamsPayload = Object.assign({}, tr.payload, { gameGuildId: guildId });
+            teamsPayload = Object.assign({}, tr.payload, {
+              gameGuildId: guildId,
+              guildName: (tr.meta && tr.meta.guildName) ? tr.meta.guildName : (tr.payload.guildName || guildName),
+            });
+            // 二次归属断言（与 team-fetch 内部双重保险）
+            const gate2 = verifyTeamsOwnership(teamsPayload.members, { guildName: teamsPayload.guildName }, {
+              expectedGuildName: guildName, expectedActiveIds: activePlayerIdSet, minRatio: 0.6,
+            });
+            if (!gate2.ok) throw new Error(gate2.reason);
+            console.log(`[sync] 队伍归属校验通过：盟名=${tr.meta && tr.meta.guildName} 交集=${gate2.hit}/${activePlayerIdSet.size}（${(gate2.ratio * 100).toFixed(1)}%）`);
             if (!teamsPayload.members || !teamsPayload.members.length) {
               teamsPayload.status = 'empty';
               teamsPayload.error = '官方队伍接口返回空数据';
@@ -206,6 +228,7 @@ async function main() {
           console.log(`[sync] 队伍同步成功：状态=${teamsStatus} 成员=${teamsPayload.members ? teamsPayload.members.length : 0} 官方total=${teamsPayload.total || 0} 体积=${(tbytes / 1024).toFixed(0)}KB 耗时=${Date.now() - t0}ms`);
         } catch (teamsErr) {
           const brief = String(teamsErr && teamsErr.message ? teamsErr.message : teamsErr).replace(/\s+/g, ' ').slice(0, 180);
+          teamsStatus = 'failed';
           console.warn('[sync] 队伍同步失败（不影响主快照，保留上次成功队伍数据）：' + brief);
           // 仅上报状态与脱敏错误摘要；失败不会覆盖上次成功内容
           try {
@@ -227,6 +250,11 @@ async function main() {
         }
       }
     }
+
+    // 6) 主流程成功：上报 success 心跳（失败仅告警，不影响主同步与退出码）
+    const durationMs = Date.now() - syncStart;
+    const summary = `抓取完成：成员=${members.length} 在盟=${active} 退盟=${members.length - active}${teamsStatus ? ' 队伍=' + teamsStatus : ''}`;
+    await hb.success({ members: members.length, active, teamsStatus: teamsStatus || 'skipped', durationMs }, summary);
   } finally {
     await context?.close().catch(() => {});
     await browser?.close().catch(() => {});
@@ -236,6 +264,7 @@ async function main() {
 main().catch(async (e) => {
   const msg = e && e.message ? e.message : String(e);
   console.error('[sync] 失败：' + msg);
+  await hb.error(e, { durationMs: Date.now() - syncStart });
   const reported = await failReport(msg);
   if (reported) {
     try { fs.writeFileSync(process.env.SYNC_FAILED_FLAG || '.sync-failed-reported', '1'); } catch (e2) {}
