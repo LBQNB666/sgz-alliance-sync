@@ -1,9 +1,9 @@
 /**
- * v2.8.0 临时只读探针 #3：先取同盟圈 myAllianceInfo 的 clan_list，再用 clan_id 切到目标盟队伍。
- * 只读、不写任何生产库；日志不输出 token、玩家ID、昵称。
+ * v2.8.0 临时只读探针 #4：验证官方 /logined/user_v2/set_guild_player_id 切换当前同盟上下文后，
+ * 官方 guildMembersWithTeams 是否返回「问鼎丨九霄」的队伍。只读生产库；结束时恢复原上下文。
  */
 import { launchBrowser, openCommunityPage, loadStorageStateFromEnvOrFile, withTimeout } from './browser.mjs';
-import { buildFastFetchJs, buildResolveGuildJs, guildMemberCheck, DEFAULT_GUILD_ID, DEFAULT_CIRCLE_ID, DEFAULT_PLAYER_ID } from './fast-fetch.js';
+import { buildFastFetchJs, buildResolveGuildJs, guildMemberCheck, DEFAULT_GUILD_ID, DEFAULT_CIRCLE_ID, DEFAULT_PLAYER_ID, GAME_ID_S3 } from './fast-fetch.js';
 
 const guildId = (process.env.ALLIANCE_GUILD_ID || DEFAULT_GUILD_ID).trim();
 const circleId = (process.env.ALLIANCE_CIRCLE_ID || DEFAULT_CIRCLE_ID).trim();
@@ -36,20 +36,80 @@ function cleanHdrs(h) {
   }
   return out;
 }
-function pathOf(u) { try { const x = new URL(u); return x.origin + x.pathname; } catch (e) { return String(u).slice(0, 160); } }
-function normName(s) { return String(s || '').replace(/\s|丨|\|/g, '').toLowerCase(); }
+function mask(v) { const s = String(v == null ? '' : v); return s ? (s.length + ':' + s.slice(0, 2) + '…' + s.slice(-2)) : ''; }
+
+async function captureTeams(context, sleepMs) {
+  const p = await context.newPage();
+  p.on('pageerror', () => {});
+  let cap = null; let respSummary = null;
+  p.on('request', (req) => {
+    try {
+      if (cap) return;
+      if (/guildMembersWithTeams/.test(req.url()) && req.method() === 'POST') {
+        const pd = req.postData() || '';
+        if (pd) cap = { url: req.url(), headers: req.headers(), postData: pd };
+      }
+    } catch (e) {}
+  });
+  p.on('response', (resp) => {
+    try {
+      if (respSummary) return;
+      if (/guildMembersWithTeams/.test(resp.url()) && resp.request().method() === 'POST') {
+        resp.json().then((j) => {
+          if (!respSummary && j && j.data) respSummary = { code: String(j.code), total: j.data.total, guildName: j.data.guildName, n: (j.data.members || []).length, members: j.data.members || [] };
+        }).catch(() => {});
+      }
+    } catch (e) {}
+  });
+  const teamsUrl = `https://sgzzlb-community.lingxigames.com/s3-yd-prod#/s3-alliance-teams?sns_guild_union_id=${encodeURIComponent(circleId)}`;
+  try { await p.goto(teamsUrl, { waitUntil: 'commit', timeout: 30000 }); } catch (e) {}
+  for (let i = 0; i < 120 && !(cap && respSummary); i++) await sleepMs(250);
+  return { p, cap, respSummary };
+}
+
+async function callSetGuildPlayer(page, pid) {
+  return page.evaluate(async ({ pid, gameId }) => {
+    try {
+      const findFiberEl = (n) => {
+        if (!n || n.nodeType !== 1) return null;
+        if (Object.keys(n).some(k => k.startsWith('__reactFiber'))) return n;
+        for (const c of n.children) { const r = findFiberEl(c); if (r) return r; }
+        return null;
+      };
+      const el = findFiberEl(document.querySelector('#app')) || findFiberEl(document.body);
+      const fk = el ? Object.keys(el).find(k => k.startsWith('__reactFiber')) : null;
+      if (!fk) return { ok: false, error: 'no react fiber' };
+      let root = el[fk]; while (root.return) root = root.return;
+      const queue = [root]; let fetcher = null;
+      while (queue.length && !fetcher) {
+        const f = queue.shift();
+        const v = f && f.memoizedProps && f.memoizedProps.value;
+        if (v && typeof v === 'object' && typeof v.fetcher === 'function') { fetcher = v.fetcher; break; }
+        if (f && f.child) queue.push(f.child);
+        if (f && f.sibling) queue.push(f.sibling);
+      }
+      if (!fetcher) return { ok: false, error: 'no fetcher' };
+      const r = await fetcher({ service: '/logined/user_v2/set_guild_player_id', method: 'POST', data: { player_id: String(pid), game_id: String(gameId) }, silent: true });
+      const sum = (x) => {
+        if (!x || typeof x !== 'object') return { type: typeof x, val: String(x).slice(0, 60) };
+        return { keys: Object.keys(x).slice(0, 12), code: x.code != null ? String(x.code) : (x.data && x.data.code != null ? String(x.data.code) : ''), msg: String(x.message || (x.data && x.data.message) || x.msg || '').slice(0, 120), success: !!(x.success || (x.data && x.data.success)) };
+      };
+      return { ok: true, resp: sum(r) };
+    } catch (e) { return { ok: false, error: String(e && e.message || e).slice(0, 200) }; }
+  }, { pid, gameId: GAME_ID_S3 });
+}
 
 async function main() {
   const storageState = loadStorageStateFromEnvOrFile(null);
   const playerId = detectPlayerId(storageState);
   const browser = await launchBrowser({ headless: true });
   let context = null;
+  let originalPid = '';
   try {
     const opened = await openCommunityPage({ browser, storageState, circleId, timeoutMs: 60000 });
     context = opened.context;
     const page = opened.page;
 
-    // 1) 目标盟名 + 在盟成员
     let targetName = '';
     try {
       const gr = await withTimeout(page.evaluate(buildResolveGuildJs(guildId, playerId)), 25000, '读取同盟名');
@@ -59,103 +119,66 @@ async function main() {
     if (!r || !r.ok || !Array.isArray(r.members)) throw new Error('主快照读取失败：' + ((r && r.error) || 'no members'));
     const activeIds = new Set(r.members.filter(m => m && !m.is_leave).map(m => String(m.player_id || '')).filter(Boolean));
     const check = guildMemberCheck(r.members, guildId);
-    console.log('[probe3] targetName=' + targetName + ' activeIds=' + activeIds.size + ' guildCheckOk=' + check.ok);
+    const samplePid = Array.from(activeIds)[0] || '';
+    console.log('[probe4] targetName=' + targetName + ' activeIds=' + activeIds.size + ' guildCheckOk=' + check.ok + ' samplePid=' + mask(samplePid));
 
-    // 2) 打开队伍页，捕获 guildMembersWithTeams 与 /allianceCircle/myAllianceInfo
-    const p1 = await context.newPage();
-    p1.on('pageerror', () => {});
-    let capTeams = null;
-    let capAlli = null;
-    let allianceJson = null;
-    const postPaths = [];
-    p1.on('request', (req) => {
-      try {
-        if (req.method() !== 'POST') return;
-        const u = req.url();
-        const pd = req.postData() || '';
-        const base = pathOf(u);
-        if (postPaths.length < 40 && !postPaths.includes(base)) postPaths.push(base);
-        if (/guildMembersWithTeams/.test(u) && !capTeams && pd) capTeams = { url: u, headers: req.headers(), postData: pd };
-        if (/allianceCircle\/myAllianceInfo/.test(u) && !capAlli) capAlli = { url: u, headers: req.headers(), postData: pd || '{}' };
-      } catch (e) {}
-    });
-    p1.on('response', (resp) => {
-      try {
-        const u = resp.url();
-        if (!/allianceCircle\/myAllianceInfo/.test(u)) return;
-        resp.json().then((j) => { if (j && j.data && !allianceJson) allianceJson = j.data; }).catch(() => {});
-      } catch (e) {}
-    });
-    const teamsUrl = `https://sgzzlb-community.lingxigames.com/s3-yd-prod#/s3-alliance-teams?sns_guild_union_id=${encodeURIComponent(circleId)}`;
-    try { await p1.goto(teamsUrl, { waitUntil: 'commit', timeout: 30000 }); } catch (e) {}
-    for (let i = 0; i < 120 && !(capTeams && (allianceJson || capAlli)); i++) await sleep(250);
-    if (!capTeams) {
-      console.log('[probe3] postPaths=' + JSON.stringify(postPaths));
-      throw new Error('未捕获到官方 guildMembersWithTeams 请求');
-    }
-    console.log('[probe3] teamsUrlPath=' + pathOf(capTeams.url) + ' allianceCaptured=' + !!(allianceJson || capAlli));
-    const baseBody = JSON.parse(capTeams.postData);
-    const cleanTeams = cleanHdrs(capTeams.headers);
+    // 基线
+    const base = await captureTeams(context, sleep);
+    if (!base.cap) throw new Error('未捕获到基线 guildMembersWithTeams 请求');
+    const baseBody = JSON.parse(base.cap.postData);
+    const baseCU = baseBody.clientUser || {};
+    originalPid = String(baseCU.playerId || '');
+    console.log('[probe4] baseline captured resp=' + (base.respSummary ? JSON.stringify({ code: base.respSummary.code, guildName: base.respSummary.guildName, total: base.respSummary.total, n: base.respSummary.n, ...overlapStats(base.respSummary.members, activeIds) }) : 'none'));
+    console.log('[probe4] baseline clientUser playerId=' + mask(baseCU.playerId) + ' sessionId=' + mask(baseCU.sessionId) + ' snsUid=' + mask(baseCU.snsUid) + ' eqAccount=' + (String(baseCU.playerId) === String(playerId)) + ' eqSample=' + (String(baseCU.playerId) === String(samplePid)) + ' headerKeys=' + JSON.stringify(Object.keys(base.cap.headers || {})));
 
-    const callApi = async (url, headers, bodyObj) => p1.evaluate(async ({ url, headers, body }) => {
-      try {
-        const resp = await fetch(url, { method: 'POST', headers, credentials: 'include', body: JSON.stringify(body) });
-        const j = await resp.json().catch(() => null);
-        return { httpStatus: resp.status, code: j && j.code != null ? String(j.code) : '', message: j && j.message ? String(j.message).slice(0, 100) : '', data: j && j.data ? j.data : null };
-      } catch (e) { return { httpStatus: 0, code: 'FETCH_ERROR', message: String(e && e.message || e).slice(0, 100), data: null }; }
-    }, { url, headers, body: bodyObj });
+    // 通过官方接口切换 guild_player_id 到九霄成员
+    const sw = await callSetGuildPlayer(page, samplePid);
+    console.log('[probe4] set_guild_player_id(sample) => ' + JSON.stringify(sw));
+    await sleep(1200);
 
-    // 3) 取 myAllianceInfo
-    if (!allianceJson) {
-      let alliUrl = capAlli ? capAlli.url : '';
-      let alliBody = baseBody;
-      let alliHdrs = cleanTeams;
-      if (capAlli) {
-        try { Object.assign(alliBody, JSON.parse(capAlli.postData)); } catch (e) {}
-        alliHdrs = cleanHdrs(capAlli.headers);
-      } else {
-        alliUrl = capTeams.url.replace(/guildCombat\/guildMembersWithTeams(?:\?.*)?$/, 'allianceCircle/myAllianceInfo');
-        console.log('[probe3] manual myAllianceInfo url=' + pathOf(alliUrl));
+    // 重新打开队伍页，捕获切换后的官方请求
+    const after = await captureTeams(context, sleep);
+    if (!after.cap) { console.log('[probe4] after-switch: 未捕获到请求'); }
+    else {
+      const afterBody = JSON.parse(after.cap.postData);
+      const aCU = afterBody.clientUser || {};
+      console.log('[probe4] after clientUser playerId=' + mask(aCU.playerId) + ' eqSample=' + (String(aCU.playerId) === String(samplePid)) + ' eqOriginal=' + (String(aCU.playerId) === String(originalPid)) + ' bodyKeysSame=' + (JSON.stringify(Object.keys(afterBody).sort()) === JSON.stringify(Object.keys(baseBody).sort())));
+      console.log('[probe4] after captured resp=' + (after.respSummary ? JSON.stringify({ code: after.respSummary.code, guildName: after.respSummary.guildName, total: after.respSummary.total, n: after.respSummary.n, ...overlapStats(after.respSummary.members, activeIds) }) : 'none'));
+      // 用旧模板重放一次（clientUser 仍是旧的）看是否受 server 端上下文影响
+      const cleanA = cleanHdrs(after.cap.headers);
+      const replay = await after.p.evaluate(async ({ url, headers, body }) => {
+        try {
+          const resp = await fetch(url, { method: 'POST', headers, credentials: 'include', body: JSON.stringify(body) });
+          const j = await resp.json().catch(() => null);
+          return { httpStatus: resp.status, code: j && j.code != null ? String(j.code) : '', guildName: j && j.data ? j.data.guildName : '', total: j && j.data ? j.data.total : null, members: (j && j.data && j.data.members) || [] };
+        } catch (e) { return { httpStatus: 0, code: 'ERR', guildName: '', total: null, members: [] }; }
+      }, { url: after.cap.url, headers: cleanA, body: Object.assign({}, afterBody, { pageNum: 1, pageSize: 50, sort: 'totalMedal', sortOrder: 'desc' }) });
+      console.log('[probe4] after replay(new template) ' + JSON.stringify({ http: replay.httpStatus, code: replay.code, guildName: replay.guildName, total: replay.total, ...overlapStats(replay.members, activeIds) }));
+      if (after.respSummary && String(after.respSummary.guildName || '') === targetName) {
+        const r200 = await after.p.evaluate(async ({ url, headers, body }) => {
+          try {
+            const resp = await fetch(url, { method: 'POST', headers, credentials: 'include', body: JSON.stringify(body) });
+            const j = await resp.json().catch(() => null);
+            return { httpStatus: resp.status, code: j && j.code != null ? String(j.code) : '', guildName: j && j.data ? j.data.guildName : '', total: j && j.data ? j.data.total : null, members: (j && j.data && j.data.members) || [] };
+          } catch (e) { return { httpStatus: 0, code: 'ERR', guildName: '', total: null, members: [] }; }
+        }, { url: after.cap.url, headers: cleanA, body: Object.assign({}, afterBody, { pageNum: 1, pageSize: 200, sort: 'totalMedal', sortOrder: 'desc' }) });
+        console.log('[probe4] after pageSize200 ' + JSON.stringify({ http: r200.httpStatus, code: r200.code, guildName: r200.guildName, total: r200.total, ...overlapStats(r200.members, activeIds) }));
       }
-      const ra = await callApi(alliUrl, alliHdrs, alliBody);
-      console.log('[probe3] myAllianceInfo http=' + ra.httpStatus + ' code=' + ra.code + ' msg=' + JSON.stringify(ra.message));
-      allianceJson = ra.data || null;
     }
-    const info = allianceJson || {};
-    const clans = Array.isArray(info.clan_list) ? info.clan_list : (Array.isArray(info.clanList) ? info.clanList : []);
-    console.log('[probe3] info keys=' + JSON.stringify(Object.keys(info)) + ' org_type=' + info.org_type + ' clanCount=' + clans.length);
-    const clanNameOf = (c) => String(c && (c.clan_name != null ? c.clan_name : c.clanName) || '');
-    const clanIdOf = (c) => (c && (c.clan_id != null ? c.clan_id : c.clanId));
-    console.log('[probe3] clans=' + JSON.stringify(clans.map(c => ({ id: clanIdOf(c), idType: typeof clanIdOf(c), name: clanNameOf(c), keys: Object.keys(c || {}) }))));
-    let hitClan = clans.find(c => clanNameOf(c) === targetName);
-    if (!hitClan && targetName) hitClan = clans.find(c => normName(clanNameOf(c)) === normName(targetName));
-    if (!hitClan && targetName) hitClan = clans.find(c => normName(clanNameOf(c)).includes(normName(targetName)) || normName(targetName).includes(normName(clanNameOf(c))));
-    console.log('[probe3] clanMatch target=' + JSON.stringify(targetName) + ' found=' + !!hitClan + ' matchedName=' + (hitClan ? JSON.stringify(clanNameOf(hitClan)) : ''));
-
-    // 4) 基线
-    const baseR = await callApi(capTeams.url, cleanTeams, Object.assign({}, baseBody, { pageNum: 1, pageSize: 50, sort: 'totalMedal', sortOrder: 'desc' }));
-    const d0 = baseR.data || {};
-    console.log('[probe3] baseline guildName=' + d0.guildName + ' total=' + d0.total + ' ' + JSON.stringify(overlapStats(d0.members || [], activeIds)) + ' member0clanId=' + JSON.stringify(((d0.members || [])[0] || {}).clanId));
-    await sleep(300);
-
-    if (hitClan) {
-      const cidRaw = clanIdOf(hitClan);
-      for (const variant of [['num', Number(cidRaw)], ['str', String(cidRaw)]]) {
-        const rc = await callApi(capTeams.url, cleanTeams, Object.assign({}, baseBody, { clan_id: variant[1], pageNum: 1, pageSize: 50, sort: 'totalMedal', sortOrder: 'desc' }));
-        const dc = rc.data || {};
-        console.log('[probe3] clanRoute_' + variant[0] + ' ' + JSON.stringify({ http: rc.httpStatus, code: rc.code, msg: rc.message, guildName: dc.guildName, total: dc.total, ...overlapStats(dc.members || [], activeIds) }));
-        await sleep(400);
-      }
-      const r200 = await callApi(capTeams.url, cleanTeams, Object.assign({}, baseBody, { clan_id: Number(cidRaw), pageNum: 1, pageSize: 200, sort: 'totalMedal', sortOrder: 'desc' }));
-      const d200 = r200.data || {};
-      console.log('[probe3] clanRoute_page200 ' + JSON.stringify({ http: r200.httpStatus, code: r200.code, msg: r200.message, guildName: d200.guildName, total: d200.total, ...overlapStats(d200.members || [], activeIds) }));
-    } else {
-      console.log('[probe3] no matched clan; skip clan route');
-    }
-    console.log('[probe3] done');
+    console.log('[probe4] done');
   } finally {
+    if (originalPid && context) {
+      try {
+        const pages = context.pages();
+        const p = pages[0];
+        if (p) {
+          const rs = await callSetGuildPlayer(p, originalPid);
+          console.log('[probe4] restore set_guild_player_id(original) => ' + JSON.stringify(rs));
+        }
+      } catch (e) { console.log('[probe4] restore failed: ' + String(e && e.message || e).slice(0, 120)); }
+    }
     await context?.close().catch(() => {});
     await browser?.close().catch(() => {});
   }
 }
-main().catch((e) => { console.error('[probe3] FATAL: ' + (e && e.message ? e.message : e)); process.exit(1); });
+main().catch((e) => { console.error('[probe4] FATAL: ' + (e && e.message ? e.message : e)); process.exit(1); });
