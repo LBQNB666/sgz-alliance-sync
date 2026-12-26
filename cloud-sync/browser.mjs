@@ -140,7 +140,7 @@ export async function openCommunityPage({
   browser, storageState, circleId,
   timeoutMs = 60000, allowLogin = false,
   navTimeoutMs = 45000, maxAttempts = 3, retryDelayMs = 1500,
-  totalTimeoutMs = 240000, pollIntervalMs = 800, log = console,
+  totalTimeoutMs = 240000, pollIntervalMs = 400, log = console,
 }) {
   const targetUrl = memberUrl(circleId);
   const startedAt = Date.now();
@@ -203,7 +203,7 @@ export async function openCommunityPage({
           ready = await page.evaluate(READY_JS);
           if (ready) break;
         } catch (e) {}
-        const wait = Math.min(Math.max(100, Number(pollIntervalMs) || 800), Math.max(0, readyDeadline - Date.now()));
+        const wait = Math.min(Math.max(100, Number(pollIntervalMs) || 400), Math.max(0, readyDeadline - Date.now()));
         if (wait > 0) await new Promise(r => setTimeout(r, wait));
       }
       if (ready) {
@@ -215,7 +215,7 @@ export async function openCommunityPage({
             if (main && !main.className.includes('active')) main.click();
             return true;
           })()`);
-          await new Promise(r => setTimeout(r, 1200));
+          await new Promise(r => setTimeout(r, 600));
         } catch (e) {}
         return { context, page };
       }

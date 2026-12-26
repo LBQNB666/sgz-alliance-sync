@@ -28,6 +28,9 @@ import { launchBrowser, openCommunityPage, loadStorageStateFromEnvOrFile, withTi
 import { fetchTeamsFromOfficial, buildNoAccessPayload, verifyTeamsOwnership } from './team-fetch.js';
 import { createHeartbeat } from './heartbeat.mjs';
 
+const probeReportUrl = String(process.env.SNAPSHOT_UPLOAD_URL || 'https://sgz-law-pages.pages.dev/api/alliance/snapshot')
+  .replace(/\/snapshot\/?$/, '/probe-report');
+
 function argValue(name) {
   const i = process.argv.indexOf(name);
   return i >= 0 && process.argv[i + 1] && !process.argv[i + 1].startsWith('--') ? process.argv[i + 1] : '';
@@ -62,7 +65,7 @@ function normalizeLoginState(raw) {
   return loadStorageStateFromEnvOrFile(null);
 }
 
-async function failReport(message) {
+async function failReport(message, code) {
   const uploadUrl = process.env.SNAPSHOT_UPLOAD_URL || '';
   const token = process.env.SYNC_UPLOAD_TOKEN || '';
   if (!uploadUrl || !token) return false;
@@ -72,7 +75,11 @@ async function failReport(message) {
     const r = await fetch(failUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-      body: JSON.stringify({ error: String(message || '抓取失败').replace(/\s+/g, ' ').trim().slice(0, 280) }),
+      body: JSON.stringify({
+        error: String(message || '抓取失败').replace(/\s+/g, ' ').trim().slice(0, 280),
+        workspaceId: (process.env.ALLIANCE_WORKSPACE_ID || '').trim() || undefined,
+        code: String(code || '').trim() || undefined,
+      }),
       signal: AbortSignal.timeout(15000),
     });
     return r.ok;
@@ -138,6 +145,7 @@ async function main() {
       gameGuildId: guildId,
       unionName: unionName || '',
       circleId: data.circleId || circleId,
+      workspaceId: (process.env.ALLIANCE_WORKSPACE_ID || '').trim() || undefined,
       fetchedAt: new Date().toISOString(),
       fetchedAtLocal: syncedAt,
       total: members.length,
@@ -152,6 +160,35 @@ async function main() {
       console.log('[sync] 已写入本地快照：' + outFile);
     }
     console.log(`[sync] 抓取成功：总成员=${members.length} 在盟=${active} 退盟=${members.length - active} 触发官方刷新=${payload.syncTriggered} 等待官方完成=${payload.waitedOfficial}${payload.syncNote ? ' 备注=' + payload.syncNote : ''}`);
+
+    // 探针模式：只上报归属盟与成员数，不上传正式快照与队伍
+    if (String(process.env.SYNC_PROBE_ONLY || '') === '1') {
+      if (noUpload) {
+        console.log('[probe] --no-upload 生效，仅本地验证完成不上报');
+      } else {
+        const probeToken = process.env.SYNC_UPLOAD_TOKEN || '';
+        const memberGuild = (Array.isArray(members) && members.length > 0 && members[0] && members[0].guildId)
+          ? String(members[0].guildId).trim() : '';
+        const memberCount = Array.isArray(members) ? members.length : (payload.members ? payload.members.length : 0);
+        const pr = await fetch(probeReportUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + probeToken },
+          body: JSON.stringify({
+            workspaceId: (process.env.ALLIANCE_WORKSPACE_ID || '').trim(),
+            gameGuildId: memberGuild || String(payload.gameGuildId || '').trim(),
+            circleId: String(payload.circleId || circleId || '').trim(),
+            guildName: String(guildName || payload.alliance || '').slice(0, 40),
+            playerId: String(playerId || '').trim(),
+            memberCount,
+          }),
+        });
+        if (!pr.ok) throw new Error('probe-report 上报失败 HTTP ' + pr.status);
+        console.log('[probe] 归属探针结果已上报完成（不上传正式快照与队伍）');
+      }
+      try { if (typeof context !== 'undefined' && context) await context.close(); } catch (_) {}
+      try { if (typeof browser !== 'undefined' && browser) await browser.close(); } catch (_) {}
+      process.exit(0);
+    }
 
     // 5) 回传云端
     if (!noUpload) {
@@ -265,7 +302,7 @@ main().catch(async (e) => {
   const msg = e && e.message ? e.message : String(e);
   console.error('[sync] 失败：' + msg);
   await hb.error(e, { durationMs: Date.now() - syncStart });
-  const reported = await failReport(msg);
+  const reported = await failReport(msg, (e && e.code) || '');
   if (reported) {
     try { fs.writeFileSync(process.env.SYNC_FAILED_FLAG || '.sync-failed-reported', '1'); } catch (e2) {}
   }

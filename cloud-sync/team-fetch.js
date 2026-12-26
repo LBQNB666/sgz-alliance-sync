@@ -339,7 +339,7 @@ export async function fetchTeamsFromOfficial(page, opts = {}) {
   const url = teamsPageUrl(circleId);
   const waitForCapture = async (ms) => {
     const end = Date.now() + ms;
-    while (Date.now() < end && !cap) await onceSleep(250);
+    while (Date.now() < end && !cap) await onceSleep(150);
   };
   let savedView = null;
   let switched = false;
@@ -357,10 +357,10 @@ export async function fetchTeamsFromOfficial(page, opts = {}) {
     try {
       await page.goto(url, { waitUntil: 'commit', timeout: 30000 });
     } catch (e) {}
-    await waitForCapture(15000);
+    await waitForCapture(8000);
     if (!cap) {
       try { await page.goto(url, { waitUntil: 'commit', timeout: 30000 }); } catch (e) {}
-      await waitForCapture(15000);
+      await waitForCapture(8000);
     }
     if (!cap) throw new Error('官方队伍页面未发出 guildMembersWithTeams 请求（可能页面未加载完成或功能未开放）');
     let baseBody;
