@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { scopedExtraBody } from './sync-scope.mjs';
 import { fileURLToPath } from 'node:url';
 
 const runSyncPath = fileURLToPath(new URL('./run-sync.mjs', import.meta.url));
@@ -65,6 +66,7 @@ async function reportFailure(fetchImpl, wid, errorMsg, code) {
   const token = process.env.SYNC_UPLOAD_TOKEN || '';
   if (!token) return;
   const body = {
+    ...scopedExtraBody(process.env),
     error: errorMsg,
     workspaceId: wid || undefined,
     code: code || undefined,

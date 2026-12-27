@@ -1,3 +1,4 @@
+import { scopedExtraBody } from './sync-scope.mjs';
 /**
  * 云同步运行状态心跳（SPEC_V260 2.B.12）
  *
@@ -96,6 +97,7 @@ export function createHeartbeat(deps = {}) {
     if (meta && typeof meta === 'object' && !Array.isArray(meta)) body.meta = meta;
     const wid = (env.ALLIANCE_WORKSPACE_ID || '').trim();
     if (wid) body.workspaceId = wid;
+    Object.assign(body, scopedExtraBody(env));
     return body;
   }
 

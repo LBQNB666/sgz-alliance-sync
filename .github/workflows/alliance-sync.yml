@@ -15,6 +15,10 @@ on:
         description: JSON array of non-legacy sync targets (empty = main alliance)
         required: false
         default: ""
+      scope:
+        description: sync scope (all, members, teams); default members
+        required: false
+        default: "members"
 
 permissions:
   contents: read
@@ -68,6 +72,7 @@ jobs:
           SNAPSHOT_UPLOAD_URL: ${{ vars.SNAPSHOT_UPLOAD_URL || 'https://sgz-law-pages.pages.dev/api/alliance/snapshot' }}
           BATCH_TARGETS: ${{ matrix.payload }}
           BATCH_REASON: ${{ matrix.reason }}
+          SYNC_SCOPE: ${{ inputs.scope || 'members' }}
         run: node cloud-sync/run-batch.mjs
       - name: Clean temp login files
         if: always()

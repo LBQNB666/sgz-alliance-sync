@@ -27,6 +27,7 @@ import {
 import { launchBrowser, openCommunityPage, loadStorageStateFromEnvOrFile, withTimeout } from './browser.mjs';
 import { fetchTeamsFromOfficial, buildNoAccessPayload, verifyTeamsOwnership } from './team-fetch.js';
 import { createHeartbeat } from './heartbeat.mjs';
+import { normalizeSyncScope, scopedExtraBody } from './sync-scope.mjs';
 
 const probeReportUrl = String(process.env.SNAPSHOT_UPLOAD_URL || 'https://sgz-law-pages.pages.dev/api/alliance/snapshot')
   .replace(/\/snapshot\/?$/, '/probe-report');
@@ -76,6 +77,7 @@ async function failReport(message, code) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
       body: JSON.stringify({
+        ...scopedExtraBody(process.env),
         error: String(message || '抓取失败').replace(/\s+/g, ' ').trim().slice(0, 280),
         workspaceId: (process.env.ALLIANCE_WORKSPACE_ID || '').trim() || undefined,
         code: String(code || '').trim() || undefined,
@@ -86,11 +88,98 @@ async function failReport(message, code) {
   } catch (e) { return false; }
 }
 
+
+// v2.11.4 队伍抓取与上传独立步骤（供混合模式与纯队伍模式复用）
+// throwOnFail=false（混合模式）：队伍失败不影响主快照，返回 teamsStatus=failed；
+// throwOnFail=true（纯队伍模式）：失败先向 /teams/sync 上报 failed 释放队伍锁，再抛错走失败退出流程。
+async function runTeamsOnlyStep({ page, guildId, circleId, guildName, activePlayerIdSet, throwOnFail }) {
+  const uploadUrl = process.env.SNAPSHOT_UPLOAD_URL || '';
+  const token = process.env.SYNC_UPLOAD_TOKEN || '';
+  if (!token) throw new Error('缺少 SYNC_UPLOAD_TOKEN，无法回传队伍数据');
+  const teamsUrl = process.env.TEAMS_SYNC_URL || uploadUrl.replace(/\/snapshot\/?$/, '/teams/sync');
+  const t0 = Date.now();
+  try {
+    const ct2 = chinaTime(new Date());
+    const expIds = activePlayerIdSet || new Set();
+    const tr = await fetchTeamsFromOfficial(page, {
+      circleId,
+      timeoutMs: 120000,
+      fetchedAt: new Date().toISOString(),
+      fetchedAtLocal: ct2.text,
+      gameGuildId: guildId,
+      guildName,
+      expectedGuildName: guildName,
+      expectedActiveIds: expIds,
+    });
+    let teamsPayload = null;
+    if (tr.status === 'no_access') {
+      teamsPayload = buildNoAccessPayload({ gameGuildId: guildId, fetchedAt: new Date().toISOString(), fetchedAtLocal: ct2.text, error: 'NO_ACCESS' });
+    } else {
+      teamsPayload = Object.assign({}, tr.payload, {
+        gameGuildId: guildId,
+        guildName: (tr.meta && tr.meta.guildName) ? tr.meta.guildName : (tr.payload.guildName || guildName),
+      });
+      const gate2 = verifyTeamsOwnership(teamsPayload.members, { guildName: teamsPayload.guildName }, {
+        expectedGuildName: guildName, expectedActiveIds: expIds, minRatio: 0.6,
+      });
+      if (!gate2.ok) throw new Error(gate2.reason);
+      if (!teamsPayload.members || !teamsPayload.members.length) {
+        teamsPayload.status = 'empty';
+        teamsPayload.error = '官方队伍接口返回空数据';
+      }
+    }
+    teamsPayload.workspaceId = (process.env.ALLIANCE_WORKSPACE_ID || '').trim() || undefined;
+    const tbytes = Buffer.byteLength(JSON.stringify(teamsPayload), 'utf8');
+    if (tbytes > 500 * 1024) console.warn('[sync] 队伍数据体积 ' + Math.round(tbytes / 1024) + 'KB 超过目标 500KB');
+    const tRes = await fetch(teamsUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify(teamsPayload),
+      signal: AbortSignal.timeout(45000),
+    });
+    const tText = await tRes.text();
+    let tBody = null;
+    try { tBody = JSON.parse(tText); } catch (e) {}
+    if (!tRes.ok || !tBody || !tBody.ok) {
+      throw new Error('队伍数据回传失败（HTTP ' + tRes.status + '）' + ((tBody && tBody.message) ? '：' + String(tBody.message).slice(0, 100) : ''));
+    }
+    const teamsStatus = tBody.status || teamsPayload.status || 'success';
+    console.log('[sync] 队伍同步成功：状态=' + teamsStatus + ' 成员=' + (teamsPayload.members ? teamsPayload.members.length : 0) + ' 官方total=' + (teamsPayload.total || 0) + ' 体积=' + Math.round(tbytes / 1024) + 'KB 耗时=' + (Date.now() - t0) + 'ms');
+    return { teamsStatus, uploaded: true };
+  } catch (teamsErr) {
+    const brief = String((teamsErr && teamsErr.message) || teamsErr).replace(/\s+/g, ' ').slice(0, 180);
+    console.warn('[sync] 队伍同步失败：' + brief + (throwOnFail ? '（纯队伍模式按失败上报）' : '（不影响主快照）'));
+    try {
+      const ct3 = chinaTime(new Date());
+      await fetch(teamsUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({
+          gameGuildId: guildId,
+          workspaceId: (process.env.ALLIANCE_WORKSPACE_ID || '').trim() || undefined,
+          status: 'failed',
+          error: brief,
+          fetchedAt: new Date().toISOString(),
+          fetchedAtLocal: ct3.text,
+        }),
+        signal: AbortSignal.timeout(20000),
+      }).then(() => {}).catch(() => {});
+    } catch (e2) {}
+    if (throwOnFail) {
+      const err = new Error('队伍抓取失败：' + brief);
+      err.code = 'TEAM_FETCH_FAILED';
+      throw err;
+    }
+    return { teamsStatus: 'failed', uploaded: false };
+  }
+}
 async function main() {
   await hb.start({ reason: process.env.SYNC_REASON || 'manual' });
   const guildId = (process.env.ALLIANCE_GUILD_ID || DEFAULT_GUILD_ID).trim();
   const circleId = (process.env.ALLIANCE_CIRCLE_ID || DEFAULT_CIRCLE_ID).trim();
   let teamsStatus = '';
+  const syncScope = normalizeSyncScope(process.env.SYNC_SCOPE);
+  console.log('[sync] 同步范围 SYNC_SCOPE=' + syncScope);
   const storageState = normalizeLoginState();
   const playerId = detectPlayerId(storageState);
   console.log(`[sync] 开始抓取：guild=${guildId} circle=${circleId} reason=${process.env.SYNC_REASON || 'manual'}`);
@@ -111,6 +200,14 @@ async function main() {
       if (attempt < 2) await new Promise(r => setTimeout(r, 1200));
     }
     if (!guildName) guildName = (process.env.ALLIANCE_NAME_FALLBACK || '未命名同盟').trim();
+
+    // v2.11.4 纯队伍模式：跳过官方全盟刷新等待、跳过成员抓取与快照上传，直接抓队伍并上传
+    if (syncScope === 'teams' && String(process.env.SYNC_PROBE_ONLY || '') !== '1') {
+      if (noUpload) throw new Error('纯队伍模式需正式上传到后端，不支持 --no-upload 干跑');
+      const trOnly = await runTeamsOnlyStep({ page, guildId, circleId, guildName, activePlayerIdSet: new Set(), throwOnFail: true });
+      await hb.success({ teamsStatus: trOnly.teamsStatus, scope: 'teams', durationMs: Date.now() - syncStart }, '队伍同步完成：状态=' + trOnly.teamsStatus);
+      return;
+    }
 
     // 2) 借用页面 fetcher 读取全量成员（含触发官方全圈刷新与等待）
     let data = null, lastErr = null;
@@ -209,82 +306,12 @@ async function main() {
       }
       console.log(`[sync] 云端回传成功：快照编号=${body.item && body.item.id} 重复=${!!body.duplicate}`);
 
-      // v2.5.0：队伍红度数据（独立文档 g:<scope>:teams；失败隔离，绝不能影响主成员快照同步）
+      // v2.5.0 / v2.11.4：混合模式下队伍红度数据（members 模式跳过，绝不抓队伍）
       const teamsUrl = process.env.TEAMS_SYNC_URL || uploadUrl.replace(/\/snapshot\/?$/, '/teams/sync');
-      if (teamsUrl && token) {
-        const t0 = Date.now();
-        let teamsPayload = null;
-        try {
-          const ct2 = chinaTime(new Date());
-          // v2.8.0：把本盟在盟成员 playerId 集合与盟名传给抓取器 —— 抓取器会切换到本盟绑定角色视角并按此校验归属
-          const activePlayerIdSet = new Set(members.filter(m => !m.isLeave && m.playerId).map(m => String(m.playerId)));
-          const tr = await fetchTeamsFromOfficial(page, {
-            circleId,
-            timeoutMs: 120000,
-            fetchedAt: new Date().toISOString(),
-            fetchedAtLocal: ct2.text,
-            gameGuildId: guildId,
-            guildName,
-            expectedGuildName: guildName,
-            expectedActiveIds: activePlayerIdSet,
-          });
-          if (tr.status === 'no_access') {
-            teamsPayload = buildNoAccessPayload({ gameGuildId: guildId, fetchedAt: new Date().toISOString(), fetchedAtLocal: ct2.text, error: 'NO_ACCESS' });
-          } else {
-            teamsPayload = Object.assign({}, tr.payload, {
-              gameGuildId: guildId,
-              guildName: (tr.meta && tr.meta.guildName) ? tr.meta.guildName : (tr.payload.guildName || guildName),
-            });
-            // 二次归属断言（与 team-fetch 内部双重保险）
-            const gate2 = verifyTeamsOwnership(teamsPayload.members, { guildName: teamsPayload.guildName }, {
-              expectedGuildName: guildName, expectedActiveIds: activePlayerIdSet, minRatio: 0.6,
-            });
-            if (!gate2.ok) throw new Error(gate2.reason);
-            console.log(`[sync] 队伍归属校验通过：盟名=${tr.meta && tr.meta.guildName} 交集=${gate2.hit}/${activePlayerIdSet.size}（${(gate2.ratio * 100).toFixed(1)}%）`);
-            if (!teamsPayload.members || !teamsPayload.members.length) {
-              teamsPayload.status = 'empty';
-              teamsPayload.error = '官方队伍接口返回空数据';
-            }
-          }
-          teamsPayload.workspaceId = (process.env.ALLIANCE_WORKSPACE_ID || '').trim() || undefined;
-          const tbytes = Buffer.byteLength(JSON.stringify(teamsPayload), 'utf8');
-          if (tbytes > 500 * 1024) console.warn(`[sync] 队伍数据体积 ${(tbytes / 1024).toFixed(0)}KB 超过目标 500KB（后端硬上限约 512KB）`);
-          const tRes = await fetch(teamsUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-            body: JSON.stringify(teamsPayload),
-            signal: AbortSignal.timeout(45000),
-          });
-          const tText = await tRes.text();
-          let tBody = null;
-          try { tBody = JSON.parse(tText); } catch (e) {}
-          if (!tRes.ok || !tBody || !tBody.ok) {
-            throw new Error('队伍数据回传失败（HTTP ' + tRes.status + '）' + ((tBody && tBody.message) ? '：' + String(tBody.message).slice(0, 100) : ''));
-          }
-          teamsStatus = tBody.status || teamsPayload.status || 'success';
-          console.log(`[sync] 队伍同步成功：状态=${teamsStatus} 成员=${teamsPayload.members ? teamsPayload.members.length : 0} 官方total=${teamsPayload.total || 0} 体积=${(tbytes / 1024).toFixed(0)}KB 耗时=${Date.now() - t0}ms`);
-        } catch (teamsErr) {
-          const brief = String(teamsErr && teamsErr.message ? teamsErr.message : teamsErr).replace(/\s+/g, ' ').slice(0, 180);
-          teamsStatus = 'failed';
-          console.warn('[sync] 队伍同步失败（不影响主快照，保留上次成功队伍数据）：' + brief);
-          // 仅上报状态与脱敏错误摘要；失败不会覆盖上次成功内容
-          try {
-            const ct3 = chinaTime(new Date());
-            await fetch(teamsUrl, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
-              body: JSON.stringify({
-                gameGuildId: guildId,
-                workspaceId: (process.env.ALLIANCE_WORKSPACE_ID || '').trim() || undefined,
-                status: 'failed',
-                error: brief,
-                fetchedAt: new Date().toISOString(),
-                fetchedAtLocal: ct3.text,
-              }),
-              signal: AbortSignal.timeout(20000),
-            }).then(() => {}).catch(() => {});
-          } catch (e2) {}
-        }
+      if (teamsUrl && token && syncScope !== 'members') {
+        const activePlayerIdSet = new Set(members.filter(m => !m.isLeave && m.playerId).map(m => String(m.playerId)));
+        const mixedRes = await runTeamsOnlyStep({ page, guildId, circleId, guildName, activePlayerIdSet, throwOnFail: false });
+        teamsStatus = mixedRes.teamsStatus;
       }
     }
 
