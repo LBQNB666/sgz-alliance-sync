@@ -186,7 +186,7 @@ async function main() {
   const browser = await launchBrowser({ headless: !headed });
   let context, page;
   try {
-    ({ context, page } = await openCommunityPage({ browser, storageState, circleId, timeoutMs: 60000 }));
+    ({ context, page } = await openCommunityPage({ browser, storageState, circleId, timeoutMs: 60000, navTimeoutMs: 45000, maxAttempts: 3, retryDelayMs: 25000, totalTimeoutMs: 240000 }));
 
     // 1) 读取同盟名
     let guildName = '', unionName = '';
