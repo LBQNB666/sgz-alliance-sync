@@ -18,8 +18,8 @@ import { fileURLToPath } from 'node:url';
 
 const runSyncPath = fileURLToPath(new URL('./run-sync.mjs', import.meta.url));
 const DEFAULT_UPLOAD_URL = 'https://sgz-law-pages.pages.dev/api/alliance/snapshot';
-const MAIN_TIMEOUT_MS = 12 * 60 * 1000;
-const SUB_TIMEOUT_MS = 8 * 60 * 1000;
+const MAIN_TIMEOUT_MS = 15 * 60 * 1000;
+const SUB_TIMEOUT_MS = 14 * 60 * 1000;
 
 function baseUrl() {
   return String(process.env.SNAPSHOT_UPLOAD_URL || DEFAULT_UPLOAD_URL).trim() || DEFAULT_UPLOAD_URL;
