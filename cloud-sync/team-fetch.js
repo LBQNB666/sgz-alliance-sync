@@ -173,6 +173,10 @@ export function verifyTeamsOwnership(members, meta, opts = {}) {
   if (expectedName && actualName && expectedName !== actualName) {
     return { ok: false, code: 'GUILD_NAME_MISMATCH', reason: `队伍归属异常：官方返回同盟「${actualName}」，非目标盟「${expectedName}」，已拦截`, hit: 0, ratio: 0 };
   }
+  // v2.11.16 F03b：官方返回盟名为空且名单不足以做 ID 交集验证时，无法确认队伍归属，必须拦截防误传
+  if (expectedName && !actualName && expIdSet.size < 20) {
+    return { ok: false, code: 'GUILD_NAME_EMPTY', reason: `队伍归属校验未通过：官方返回同盟名为空且缺少在盟成员名单交叉验证，无法确认属于目标盟「${expectedName}」，已拦截防误传`, hit: 0, ratio: 0 };
+  }
   if (expIdSet.size >= 20) {
     let hit = 0;
     const seen = new Set();
@@ -249,7 +253,8 @@ export async function switchGuildViewContext(page, opts = {}) {
     // 2026-12-30 修复：get_my_sns_player_infos 只返回社区主页外显角色（可能仅为 1 个外盟角色），
     // 必须查全量已绑定角色 get_my_sns_players（player_infos）为主，合并原外显接口与当前展示角色兜底；
     // 匹配严格优先「同盟名一致且角色 ID 在目标盟在盟成员 ID 集合内」双条件，绝不选明确挂在其他盟名下的角色。
-    const addRole = (x, bucket) => {
+    // v2.11.16 F05：来源优先级 rank（外显 1 < 全量 2 < 当前展示角色 3）；同 rank 只补空，高 rank 才覆盖低 rank 非空盟名
+    const addRole = (x, bucket, rankMap, rank) => {
       if (!x || typeof x !== 'object') return;
       const pi = (x.player_info && typeof x.player_info === 'object') ? x.player_info : x;
       const pid = String(x.player_id || pi.player_id || '').trim();
@@ -261,22 +266,24 @@ export async function switchGuildViewContext(page, opts = {}) {
         allianceName: String(pi.alliance_name || pi.allianceName || '').trim(),
       };
       const prev = bucket.get(pid);
-      if (!prev) bucket.set(pid, item);
+      if (!prev) { bucket.set(pid, item); rankMap.set(pid, rank || 0); }
       else {
         if (!prev.serverId && item.serverId) prev.serverId = item.serverId;
         if (!prev.name && item.name) prev.name = item.name;
-        if (!prev.allianceName && item.allianceName) prev.allianceName = item.allianceName;
+        const prevRank = rankMap.get(pid) || 0;
+        if (item.allianceName && (!prev.allianceName || (rank != null && rank > prevRank))) { prev.allianceName = item.allianceName; rankMap.set(pid, rank || 0); }
       }
     };
     const bucket = new Map();
+    const anRankMap = new Map();
     const pfull = await sfxCall('/user/get_my_sns_players', { game_id: arg.gameId });
     const fullArr = pfull.ok && pfull.r && Array.isArray(pfull.r.player_infos) ? pfull.r.player_infos : null;
-    if (fullArr) fullArr.forEach(x => addRole(x, bucket));
+    if (fullArr) fullArr.forEach(x => addRole(x, bucket, anRankMap, 2));
     const pinfo = await sfxCall('/user/get_my_sns_player_infos', { game_id: arg.gameId });
     const extArr = pinfo.ok && pinfo.r && Array.isArray(pinfo.r.player_info_list) ? pinfo.r.player_info_list : null;
-    if (extArr) extArr.forEach(x => addRole(x, bucket));
+    if (extArr) extArr.forEach(x => addRole(x, bucket, anRankMap, 1));
     const spiPi = (spi && spi.player_info && typeof spi.player_info === 'object') ? spi.player_info : {};
-    if (orig.showId) addRole({ player_id: orig.showId, server_id: orig.serverId, player_info: { name: spiPi.name || '', alliance_name: spiPi.alliance_name || '' } }, bucket);
+    if (orig.showId) addRole({ player_id: orig.showId, server_id: orig.serverId, player_info: { name: spiPi.name || '', alliance_name: spiPi.alliance_name || '' } }, bucket, anRankMap, 3);
     const list = Array.from(bucket.values());
     if (!fullArr && !extArr && list.length === 0) {
       return { ok: false, code: 'PLAYER_LIST_FAILED', message: '读取账号绑定角色失败：全量与外显角色接口均不可用' };
@@ -284,7 +291,14 @@ export async function switchGuildViewContext(page, opts = {}) {
     const idSet = new Set(arg.expectedIds || []);
     const hasIds = idSet.size > 0;
     let target = (hasIds && arg.expectedGuildName) ? list.find(x => x.allianceName === arg.expectedGuildName && idSet.has(x.playerId)) : null;
-    if (!target && arg.expectedGuildName) target = list.find(x => x.allianceName === arg.expectedGuildName);
+    // v2.11.16 F03a：第②优先级同名候选多于 1 个且无在盟名单可区分时拒绝盲选，防止误选历史/退盟角色抓错盟
+    if (!target && arg.expectedGuildName) {
+      const sameGuildRoles = list.filter(x => x.allianceName === arg.expectedGuildName);
+      if (!hasIds && sameGuildRoles.length > 1) {
+        return { ok: false, code: 'AMBIGUOUS_GUILD_ROLE', message: '账号下存在 ' + sameGuildRoles.length + ' 个同盟名为「' + arg.expectedGuildName + '」的候选角色且当前缺少在盟名单区分，已拒绝盲选防抓错盟；请先在成员同步模式刷新名单或解绑无关角色' };
+      }
+      target = sameGuildRoles[0] || null;
+    }
     if (!target && hasIds) target = list.find(x => idSet.has(x.playerId) && (!x.allianceName || !arg.expectedGuildName || x.allianceName === arg.expectedGuildName));
     if (!target || !target.playerId || !target.serverId) {
       return { ok: false, code: 'NO_BOUND_ROLE', message: '当前社区登录账号已绑定角色列表（共 ' + list.length + ' 个）中未找到属于目标同盟「' + (arg.expectedGuildName || '本盟') + '」的有效游戏角色，无法切换队伍视角；请确认已在官方社区绑定本盟角色后更新登录态' };
@@ -311,12 +325,20 @@ export async function switchGuildViewContext(page, opts = {}) {
     const cspi = chr.show_player_info || {};
     const nowId = String(cspi.player_id || chr.link_player_id || '').trim();
     if (nowId && nowId !== target.playerId) {
-      return { ok: false, code: 'SWITCH_UNVERIFIED', message: '切换本盟角色视角后校验未通过（当前角色仍不是本盟角色）' };
+      return { ok: false, code: 'SWITCH_UNVERIFIED', message: '切换本盟角色视角后校验未通过（当前角色仍不是本盟角色）', __saved: saved };
     }
     return { ok: true, switched: true, saved: saved, roleName: target.name };
   `;
   try {
     const r = await sfxEval(page, arg, body, 30000, '切换本盟角色视角');
+    // v2.11.16 F04：半途失败（SWITCH_UNVERIFIED）时自动恢复原角色视角，恢复后清除内部字段，保证返回体干净
+    if (r && typeof r === 'object' && r.__saved) {
+      const rollbackSaved = r.__saved;
+      delete r.__saved;
+      if (!r.ok) {
+        try { await restoreGuildViewContext(page, rollbackSaved, (arg && arg.gameId) || '10000100'); } catch (eRb) {}
+      }
+    }
     return r && typeof r === 'object' ? r : { ok: false, code: 'SWITCH_ERROR', message: '切换本盟角色视角返回异常' };
   } catch (e) {
     return { ok: false, code: 'SWITCH_TIMEOUT', message: '切换本盟角色视角超时：' + String(e && e.message || e).slice(0, 80) };
