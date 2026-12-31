@@ -9,7 +9,7 @@
  * 可选环境变量：
  *   ALLIANCE_GUILD_ID      默认 6b13710bafacf100e916bab1
  *   ALLIANCE_CIRCLE_ID     默认 6ab5c6f15980e94408073832
- *   PLAYER_ID              默认从 storageState 的 localStorage 自动识别，找不到用 121090931
+ *   PLAYER_ID              可选：显式指定 use_player 角色 ID（排障用）；不设时由 storageState + 页面接口解析本盟可用角色
  *   SYNC_REASON            manual / scheduled（仅日志）
  *   SYNC_OUT               把快照另存为本地 JSON（调试用）
  *   SYNC_STATUS_URL        心跳状态端点（缺省由 SNAPSHOT_UPLOAD_URL 推导 /sync/status）
@@ -21,9 +21,10 @@
  */
 import fs from 'node:fs';
 import {
-  DEFAULT_CIRCLE_ID, DEFAULT_GUILD_ID, DEFAULT_PLAYER_ID,
+  DEFAULT_CIRCLE_ID, DEFAULT_GUILD_ID,
   buildFastFetchJs, buildResolveGuildJs, mapMember, chinaTime, guildMemberCheck,
 } from './fast-fetch.js';
+import { resolvePlayerIdForGuild, maskPlayerId } from './player-resolve.mjs';
 import { launchBrowser, openCommunityPage, loadStorageStateFromEnvOrFile, withTimeout } from './browser.mjs';
 import { fetchTeamsFromOfficial, buildNoAccessPayload, verifyTeamsOwnership } from './team-fetch.js';
 import { createHeartbeat } from './heartbeat.mjs';
@@ -44,19 +45,6 @@ const outFile = argValue('--out') || process.env.SYNC_OUT || '';
 // 运行状态心跳（SPEC 2.B.12）：失败仅告警，不影响主同步与退出码
 const hb = createHeartbeat({ noUpload });
 const syncStart = Date.now();
-
-function detectPlayerId(storageState) {
-  if (process.env.PLAYER_ID) return String(process.env.PLAYER_ID).trim();
-  try {
-    for (const o of storageState.origins || []) {
-      for (const x of o.localStorage || []) {
-        const m = /^(\d+)_latest_guild_id$/.exec(x.name || '');
-        if (m) return m[1];
-      }
-    }
-  } catch (e) {}
-  return DEFAULT_PLAYER_ID;
-}
 
 function normalizeLoginState(raw) {
   if (loginStateFile) {
@@ -181,12 +169,25 @@ async function main() {
   const syncScope = normalizeSyncScope(process.env.SYNC_SCOPE);
   console.log('[sync] 同步范围 SYNC_SCOPE=' + syncScope);
   const storageState = normalizeLoginState();
-  const playerId = detectPlayerId(storageState);
+  let playerId = String(process.env.PLAYER_ID || '').trim();
+  if (playerId) console.log('[sync] 使用 PLAYER_ID 环境变量指定角色（尾号 ' + maskPlayerId(playerId) + '）');
   console.log(`[sync] 开始抓取：guild=${guildId} circle=${circleId} reason=${process.env.SYNC_REASON || 'manual'}`);
   const browser = await launchBrowser({ headless: !headed });
   let context, page;
   try {
     ({ context, page } = await openCommunityPage({ browser, storageState, circleId, timeoutMs: 60000, navTimeoutMs: 45000, maxAttempts: 3, retryDelayMs: 25000, totalTimeoutMs: 260000 }));
+
+    // v2.11.19：多角色账号按目标盟解析可用 playerId（不再用 localStorage 第一个键，不再硬编码回落主盟玩家 ID）
+    if (!playerId) {
+      const prd = await resolvePlayerIdForGuild(page, { guildId, storageState });
+      if (!prd || !prd.ok || !prd.playerId) {
+        const rErr = new Error((prd && prd.message) || '解析抓取角色失败');
+        rErr.code = (prd && prd.code) || 'NO_ROLE_FOR_GUILD';
+        throw rErr;
+      }
+      playerId = prd.playerId;
+      console.log('[sync] 角色解析完成：候选 ' + prd.candidates + ' 个，已选中可用角色（尾号 ' + maskPlayerId(playerId) + '）');
+    }
 
     // 1) 读取同盟名
     let guildName = '', unionName = '';
